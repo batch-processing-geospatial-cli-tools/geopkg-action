@@ -1,0 +1,113 @@
+name: Self-test
+
+# Runs the action from the checked-out repo against the tiny project in
+# example/. This is the only test that proves the composite action actually
+# works on a runner: the pytest suite covers the helper package, not the YAML.
+
+on:
+  push:
+    branches: [main, build]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-action:
+    name: gdal:${{ matrix.gdal }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gdal: [wheels, apt]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run geopkg-action against example/
+        id: geopkg
+        uses: ./
+        with:
+          python-version: "3.12"
+          gdal: ${{ matrix.gdal }}
+          install: uv
+          extras: dev
+          working-directory: example
+          min-coverage: "90"
+          publish: none
+
+      - name: Check the action's outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel='${{ steps.geopkg.outputs.wheel-path }}'
+          sdist='${{ steps.geopkg.outputs.sdist-path }}'
+          version='${{ steps.geopkg.outputs.version }}'
+          coverage='${{ steps.geopkg.outputs.coverage-percent }}'
+          echo "wheel=${wheel} sdist=${sdist} version=${version} coverage=${coverage}"
+          # Paths are relative to working-directory, i.e. example/.
+          test -f "example/${wheel}"
+          test -f "example/${sdist}"
+          test "${version}" = "0.2.0"
+          # coverage-percent must be a number, not an empty string.
+          python -c "import sys; sys.exit(0 if float('${coverage}') >= 90 else 1)"
+
+      - name: Check the GDAL environment the action exported
+        if: matrix.gdal == 'apt'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These variables were written to $GITHUB_ENV by the composite action,
+          # so they must be visible here, in the *calling* job.
+          : "${GDAL_CONFIG:?GDAL_CONFIG was not exported}"
+          : "${GDAL_VERSION:?GDAL_VERSION was not exported}"
+          : "${GDAL_DATA:?GDAL_DATA was not exported}"
+          : "${PROJ_LIB:?PROJ_LIB was not exported}"
+          test -d "${GDAL_DATA}"
+          test -d "${PROJ_LIB}"
+          test "$(gdal-config --version)" = "${GDAL_VERSION}"
+          gdalinfo --version
+          echo "GDAL ${GDAL_VERSION} is on PATH with matching data directories"
+
+      - name: Check that wheels mode left no stale GDAL data paths
+        if: matrix.gdal == 'wheels'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${GDAL_DATA:-}" ] || [ -n "${PROJ_LIB:-}" ]; then
+            echo "::error::wheels mode leaked GDAL_DATA/PROJ_LIB into the job" >&2
+            exit 1
+          fi
+          echo "No system GDAL/PROJ data paths are set, as intended"
+
+  skip-everything:
+    name: all stages disabled
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run with every optional stage turned off
+        id: geopkg
+        uses: ./
+        with:
+          gdal: none
+          lint: "false"
+          typecheck: "false"
+          test: "false"
+          build: "false"
+          working-directory: example
+          extras: dev
+
+      - name: Outputs are empty when nothing was built or measured
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z '${{ steps.geopkg.outputs.wheel-path }}'
+          test -z '${{ steps.geopkg.outputs.version }}'
+          test -z '${{ steps.geopkg.outputs.coverage-percent }}'
+          test ! -d example/dist
+          echo "Every disabled stage was genuinely skipped"

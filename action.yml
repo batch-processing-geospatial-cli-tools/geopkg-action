@@ -1,0 +1,388 @@
+name: geopkg-action
+description: >-
+  Lint, type-check, test, build and publish a Python geospatial CLI, with GDAL
+  and PROJ set up correctly for the runner.
+author: batch-processing.com
+
+branding:
+  icon: globe
+  color: green
+
+inputs:
+  python-version:
+    description: >-
+      Python version to set up, passed through to actions/setup-python.
+      Accepts anything setup-python accepts, e.g. "3.12" or "3.13.0-rc.2".
+    required: false
+    default: "3.12"
+  gdal:
+    description: >-
+      How GDAL/PROJ are provisioned: "none" (no geospatial stack),
+      "wheels" (GDAL vendored inside rasterio/pyogrio/pyproj wheels — the
+      default and the right answer for most projects), "apt" (system GDAL from
+      the Ubuntu archive, needed for source builds of the GDAL bindings or for
+      shelling out to gdalwarp/ogr2ogr) or "conda-forge".
+    required: false
+    default: wheels
+  gdal-version:
+    description: >-
+      GDAL version to pin. Only valid with gdal: apt (adds the UbuntuGIS PPA and
+      pins libgdal-dev) or gdal: conda-forge. Leave empty for the distribution
+      default. Pinning is rejected in wheels mode, where the GDAL version is a
+      property of the rasterio/pyogrio wheel you pin instead.
+    required: false
+    default: ""
+  install:
+    description: 'Dependency installer to use: "uv" or "pip".'
+    required: false
+    default: uv
+  extras:
+    description: >-
+      Optional-dependency extras to install, comma or space separated, e.g.
+      "dev,test". The extras must provide ruff, mypy, pytest and pytest-cov if
+      the corresponding steps are enabled.
+    required: false
+    default: ""
+  lint:
+    description: Run "ruff check" and "ruff format --check".
+    required: false
+    default: "true"
+  typecheck:
+    description: Run "mypy" over the project.
+    required: false
+    default: "true"
+  test:
+    description: Run "pytest".
+    required: false
+    default: "true"
+  test-args:
+    description: Extra arguments appended to the pytest invocation.
+    required: false
+    default: ""
+  coverage:
+    description: >-
+      Collect coverage during the test run, expose it as the coverage-percent
+      output and show it in the step summary. Ignored when test is false.
+    required: false
+    default: "true"
+  min-coverage:
+    description: >-
+      Minimum total statement coverage percentage. The job fails below it.
+      Empty means measure but do not gate.
+    required: false
+    default: ""
+  build:
+    description: Run "python -m build" and upload the wheel and sdist as an artifact.
+    required: false
+    default: "true"
+  publish:
+    description: >-
+      Where to publish the built distributions: "none", "testpypi" or "pypi".
+      Publishing uses PyPI trusted publishing (OIDC), so the calling job needs
+      "permissions: id-token: write" and no API token.
+    required: false
+    default: none
+  working-directory:
+    description: Directory holding the project's pyproject.toml.
+    required: false
+    default: "."
+  cache:
+    description: Cache the Python/uv dependency downloads between runs.
+    required: false
+    default: "true"
+
+outputs:
+  wheel-path:
+    description: Path to the built wheel, empty when build is false.
+    value: ${{ steps.dist.outputs.wheel-path }}
+  sdist-path:
+    description: Path to the built sdist, empty when build is false.
+    value: ${{ steps.dist.outputs.sdist-path }}
+  coverage-percent:
+    description: Total statement coverage as a percentage, e.g. "93.41".
+    value: ${{ steps.coverage.outputs.coverage-percent }}
+  version:
+    description: Version of the built distribution, taken from the wheel filename.
+    value: ${{ steps.dist.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Verify the repository was checked out
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if [ ! -f pyproject.toml ]; then
+          echo "::error::geopkg-action: no pyproject.toml in '$(pwd)'." >&2
+          echo "Add 'uses: actions/checkout@v4' before this action, and set" >&2
+          echo "working-directory if the project does not live at the repo root." >&2
+          exit 1
+        fi
+        echo "Found $(pwd)/pyproject.toml"
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install the geopkg-action helper
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Installed into its own virtualenv so this action's helper can never
+        # perturb the dependency versions the project under test resolves.
+        # Deliberately *not* added to $GITHUB_PATH: a venv's bin directory would
+        # shadow `python` for every later step, including the project's build.
+        python -m venv "${RUNNER_TEMP}/geopkg-action-venv"
+        "${RUNNER_TEMP}/geopkg-action-venv/bin/python" -m pip install \
+          --quiet --disable-pip-version-check "${GITHUB_ACTION_PATH}"
+        echo "GEOPKG_HELPER=${RUNNER_TEMP}/geopkg-action-venv/bin/geopkg-action" \
+          >> "${GITHUB_ENV}"
+
+    - name: Validate inputs and resolve the GDAL plan
+      id: config
+      shell: bash
+      env:
+        # Composite actions do not receive INPUT_* automatically, so pass them.
+        INPUT_PYTHON_VERSION: ${{ inputs.python-version }}
+        INPUT_GDAL: ${{ inputs.gdal }}
+        INPUT_GDAL_VERSION: ${{ inputs.gdal-version }}
+        INPUT_INSTALL: ${{ inputs.install }}
+        INPUT_EXTRAS: ${{ inputs.extras }}
+        INPUT_LINT: ${{ inputs.lint }}
+        INPUT_TYPECHECK: ${{ inputs.typecheck }}
+        INPUT_TEST: ${{ inputs.test }}
+        INPUT_TEST_ARGS: ${{ inputs.test-args }}
+        INPUT_COVERAGE: ${{ inputs.coverage }}
+        INPUT_MIN_COVERAGE: ${{ inputs.min-coverage }}
+        INPUT_BUILD: ${{ inputs.build }}
+        INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_CACHE: ${{ inputs.cache }}
+      run: |
+        set -euo pipefail
+        "${GEOPKG_HELPER}" validate-inputs
+
+    - name: Provision GDAL and PROJ from apt
+      if: steps.config.outputs.gdal-apt == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        if [ -n "${GEOPKG_APT_REPOS}" ]; then
+          sudo apt-get install -y -qq --no-install-recommends software-properties-common
+          for repo in ${GEOPKG_APT_REPOS}; do
+            sudo add-apt-repository -y "${repo}"
+          done
+          sudo apt-get update -qq
+        fi
+        # shellcheck disable=SC2086
+        sudo apt-get install -y -qq --no-install-recommends ${GEOPKG_APT_PACKAGES}
+
+        # This block is the part that everyone gets wrong. All four variables
+        # must come from the *same* installation: gdal-config is the single
+        # source of truth for the GDAL version and its data directory, and
+        # PROJ_LIB must point at the PROJ data shipped alongside it. Exporting
+        # them through $GITHUB_ENV (not `export`) is what makes them visible to
+        # every later step, including the caller's own steps.
+        if ! command -v gdal-config >/dev/null 2>&1; then
+          echo "::error::geopkg-action: gdal-config missing after installing libgdal-dev." >&2
+          exit 1
+        fi
+        gdal_config="$(command -v gdal-config)"
+        gdal_version="$("${gdal_config}" --version)"
+        gdal_data="$("${gdal_config}" --datadir)"
+        proj_data="$(pkg-config --variable=datadir proj 2>/dev/null || true)"
+        if [ -z "${proj_data}" ] || [ ! -d "${proj_data}" ]; then
+          proj_data=/usr/share/proj
+        fi
+
+        {
+          echo "GDAL_CONFIG=${gdal_config}"
+          echo "GDAL_VERSION=${gdal_version}"
+          echo "GDAL_DATA=${gdal_data}"
+          echo "PROJ_LIB=${proj_data}"
+          # PROJ 9 renamed PROJ_LIB to PROJ_DATA and warns on the old name; set
+          # both so the job is quiet on old and new PROJ alike.
+          echo "PROJ_DATA=${proj_data}"
+          # Header search paths, so `pip install GDAL==${GDAL_VERSION}` can
+          # actually compile the bindings against these headers.
+          echo "CPLUS_INCLUDE_PATH=/usr/include/gdal"
+          echo "C_INCLUDE_PATH=/usr/include/gdal"
+        } >> "${GITHUB_ENV}"
+
+        echo "GDAL ${gdal_version} (data ${gdal_data}), PROJ data ${proj_data}"
+
+    - name: Provision GDAL and PROJ from conda-forge
+      if: steps.config.outputs.gdal-conda == 'true'
+      uses: conda-incubator/setup-miniconda@v3
+      with:
+        auto-update-conda: false
+        activate-environment: geopkg
+        channels: conda-forge
+        miniforge-version: latest
+        python-version: ${{ inputs.python-version }}
+
+    - name: Export the conda-forge GDAL environment
+      if: steps.config.outputs.gdal-conda == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        prefix="${CONDA}/envs/geopkg"
+        # shellcheck disable=SC2086
+        conda install -y -p "${prefix}" -c conda-forge ${GEOPKG_CONDA_PACKAGES}
+        # Putting the env on $GITHUB_PATH rather than relying on `conda activate`
+        # keeps every later step on a plain `shell: bash`, which composite
+        # actions require anyway.
+        echo "${prefix}/bin" >> "${GITHUB_PATH}"
+        {
+          echo "GDAL_DATA=${prefix}/share/gdal"
+          echo "PROJ_LIB=${prefix}/share/proj"
+          echo "PROJ_DATA=${prefix}/share/proj"
+          echo "GDAL_VERSION=$("${prefix}/bin/gdal-config" --version)"
+          echo "GDAL_CONFIG=${prefix}/bin/gdal-config"
+        } >> "${GITHUB_ENV}"
+
+    - name: Clear inherited GDAL and PROJ variables
+      if: steps.config.outputs.gdal-mode == 'wheels'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # rasterio/pyogrio/pyproj wheels vendor their own GDAL and PROJ together
+        # with the matching data files. A GDAL_DATA or PROJ_LIB inherited from
+        # the runner image points them at a *different* version's data and
+        # produces "Unable to open EPSG support file" or silently wrong
+        # transforms, so the correct move here is to clear the variables.
+        cleared=""
+        for name in ${GEOPKG_GDAL_UNSET}; do
+          # Only emit for variables that are actually set: $GITHUB_ENV cannot
+          # unset a variable, only blank it, and a blank GDAL_DATA is worse than
+          # an absent one.
+          if [ -n "${!name:-}" ]; then
+            echo "${name}=" >> "${GITHUB_ENV}"
+            cleared="${cleared} ${name}"
+          fi
+        done
+        echo "Cleared:${cleared:- nothing (runner had none set)}"
+
+    - name: Set up uv
+      if: steps.config.outputs.use-uv == 'true'
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: ${{ steps.config.outputs.cache }}
+        cache-dependency-glob: ${{ inputs.working-directory }}/pyproject.toml
+
+    - name: Install project dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if [ "${GEOPKG_USE_UV}" = "true" ]; then
+          # shellcheck disable=SC2086
+          uv sync --python "${GEOPKG_PYTHON_VERSION}" ${GEOPKG_EXTRAS_FLAGS}
+          echo "GEOPKG_RUN=uv run --no-sync" >> "${GITHUB_ENV}"
+        else
+          python -m pip install --upgrade --quiet pip
+          python -m pip install --quiet -e ".${GEOPKG_EXTRAS_FLAGS}"
+          echo "GEOPKG_RUN=" >> "${GITHUB_ENV}"
+        fi
+
+    - name: Lint with ruff
+      if: steps.config.outputs.lint == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        ${GEOPKG_RUN} ruff check .
+        ${GEOPKG_RUN} ruff format --check .
+
+    - name: Type-check with mypy
+      if: steps.config.outputs.typecheck == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        ${GEOPKG_RUN} mypy
+
+    - name: Run tests
+      if: steps.config.outputs.test == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cov_args=""
+        if [ "${GEOPKG_COVERAGE}" = "true" ]; then
+          cov_args="--cov --cov-report=term-missing --cov-report=xml:${RUNNER_TEMP}/coverage.xml"
+        fi
+        # shellcheck disable=SC2086
+        ${GEOPKG_RUN} pytest --junitxml="${RUNNER_TEMP}/junit.xml" ${cov_args} ${GEOPKG_TEST_ARGS}
+
+    - name: Check the coverage threshold
+      id: coverage
+      if: steps.config.outputs.coverage == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        "${GEOPKG_HELPER}" coverage-gate --report "${RUNNER_TEMP}/coverage.xml"
+
+    - name: Build the wheel and sdist
+      if: steps.config.outputs.build == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade --quiet build
+        python -m build --outdir dist
+
+    - name: Collect distribution metadata
+      id: dist
+      if: steps.config.outputs.build == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        "${GEOPKG_HELPER}" dist-info --dist-dir dist
+
+    - name: Upload the distributions
+      if: steps.config.outputs.build == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist-py${{ inputs.python-version }}-gdal-${{ inputs.gdal }}
+        path: ${{ inputs.working-directory }}/dist/*
+        if-no-files-found: error
+
+    - name: Publish to TestPyPI
+      if: steps.config.outputs.publish == 'testpypi'
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        packages-dir: ${{ inputs.working-directory }}/dist
+        repository-url: https://test.pypi.org/legacy/
+
+    - name: Publish to PyPI
+      if: steps.config.outputs.publish == 'pypi'
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        packages-dir: ${{ inputs.working-directory }}/dist
+
+    - name: Write the step summary
+      if: always() && steps.config.outcome == 'success'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        proj_version="$(${GEOPKG_RUN:-} python -c \
+          'import pyproj; print(pyproj.proj_version_str)' 2>/dev/null || true)"
+        "${GEOPKG_HELPER}" summary \
+          --python-version "$(python -c 'import platform; print(platform.python_version())')" \
+          --gdal-mode "${GEOPKG_GDAL_MODE}" \
+          --gdal-version "${GDAL_VERSION:-}" \
+          --proj-version "${proj_version}" \
+          --package-version "${{ steps.dist.outputs.version }}" \
+          --junit "${RUNNER_TEMP}/junit.xml" \
+          --coverage-percent "${{ steps.coverage.outputs.coverage-percent }}" \
+          --lint "${GEOPKG_LINT}" \
+          --typecheck "${GEOPKG_TYPECHECK}" \
+          --wheel-path "${{ steps.dist.outputs.wheel-path }}" \
+          --sdist-path "${{ steps.dist.outputs.sdist-path }}" \
+          --published-to "${GEOPKG_PUBLISH}"
