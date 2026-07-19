@@ -46,7 +46,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: batch-processing-geospatial-cli-tools/geopkg-action@v1
         with:
           extras: dev
@@ -70,7 +70,7 @@ Most geospatial Python projects need no system GDAL at all. This is the default,
 fastest configuration:
 
 ```yaml
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: batch-processing-geospatial-cli-tools/geopkg-action@v1
         with:
           python-version: "3.13"
@@ -103,7 +103,7 @@ jobs:
             gdal: conda-forge
             gdal-version: "3.10"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: batch-processing-geospatial-cli-tools/geopkg-action@v1
         with:
           python-version: ${{ matrix.python-version }}
@@ -131,7 +131,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: package
         uses: batch-processing-geospatial-cli-tools/geopkg-action@v1
         with:

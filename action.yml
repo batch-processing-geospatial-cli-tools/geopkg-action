@@ -115,14 +115,14 @@ runs:
         set -euo pipefail
         if [ ! -f pyproject.toml ]; then
           echo "::error::geopkg-action: no pyproject.toml in '$(pwd)'." >&2
-          echo "Add 'uses: actions/checkout@v4' before this action, and set" >&2
+          echo "Add 'uses: actions/checkout@v7' before this action, and set" >&2
           echo "working-directory if the project does not live at the repo root." >&2
           exit 1
         fi
         echo "Found $(pwd)/pyproject.toml"
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -216,7 +216,7 @@ runs:
 
     - name: Provision GDAL and PROJ from conda-forge
       if: steps.config.outputs.gdal-conda == 'true'
-      uses: conda-incubator/setup-miniconda@v3
+      uses: conda-incubator/setup-miniconda@v4
       with:
         auto-update-conda: false
         activate-environment: geopkg
@@ -268,7 +268,7 @@ runs:
 
     - name: Set up uv
       if: steps.config.outputs.use-uv == 'true'
-      uses: astral-sh/setup-uv@v5
+      uses: astral-sh/setup-uv@v7
       with:
         enable-cache: ${{ steps.config.outputs.cache }}
         cache-dependency-glob: ${{ inputs.working-directory }}/pyproject.toml
@@ -346,7 +346,7 @@ runs:
 
     - name: Upload the distributions
       if: steps.config.outputs.build == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: dist-py${{ inputs.python-version }}-gdal-${{ inputs.gdal }}
         path: ${{ inputs.working-directory }}/dist/*

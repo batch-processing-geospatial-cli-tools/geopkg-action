@@ -26,7 +26,7 @@ jobs:
       matrix:
         gdal: [wheels, apt]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run geopkg-action against example/
         id: geopkg
@@ -88,7 +88,7 @@ jobs:
     name: all stages disabled
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run with every optional stage turned off
         id: geopkg
